@@ -409,3 +409,51 @@ for (const method of ['announce', 'announceAtNextTrack'] as const) {
   });
 }
 
+
+// settings.talkSource: a pooled ident airs a clip already on disk, and an
+// empty pool goes live inside the token budget and stays quiet outside it.
+function poolFixture(clip: { text: string; wavPath: string } | null, budgetNormal = true) {
+  const calls: any[] = [];
+  const logs: string[] = [];
+  const run = createStationIdRunner(() => ({
+    withTrace: (_trace, fn) => fn(),
+    prepareEpisodeContext: async ctx => ctx,
+    getFullContext: async () => { calls.push({ kind: 'context' }); return { clock: { spokenDaypart: 'in the afternoon' } }; },
+    settings: { pickOnAirSpeaker: () => persona },
+    session: { captureAutomaticHostSpeech: () => ({ persona, hostSpeech: null }) },
+    pickStationId: createStationIdPicker(() => 0),
+    stationIdDaypartStamp: (daypart, allowed) => allowed ? daypart : null,
+    speakClockAllowed: () => true,
+    dj: { generateStationId: async () => { calls.push({ kind: 'model' }); return 'Improvised fixture.'; } },
+    talkPool: { draw: async () => clip },
+    optionalSegmentsAllowed: () => budgetNormal,
+    queue: {
+      log: (_scope, line) => { logs.push(line); },
+      getDjRecap: () => null,
+      getRecentOpeners: () => [],
+      announce: async (script, kind, opts) => { calls.push({ kind: 'immediate', script, segment: kind, opts }); return { accepted: true }; },
+      announceAtNextTrack: async (script, kind, opts) => { calls.push({ kind: 'next-track', script, segment: kind, opts }); return true; },
+    },
+  }) as any);
+  return { run, calls, logs };
+}
+
+test('a pooled ident airs its clip with no model, no context and no daypart claim', async () => {
+  const { run, calls } = poolFixture({ text: 'Pooled ident.', wavPath: '/tmp/pooled.wav' });
+  assert.equal(await run({ atNextTrack: true, automatic: true, source: 'pool' }), 'Pooled ident.');
+  assert.deepEqual(calls, [{
+    kind: 'next-track', script: 'Pooled ident.', segment: 'station-id',
+    opts: { persona, daypart: null, noClockClaim: true, clip: '/tmp/pooled.wav', hostSpeech: null, meta: { personaId: persona.id, personaName: persona.name } },
+  }]);
+});
+
+test('an empty pool is skipped over the token budget and falls to the live path inside it', async () => {
+  const quiet = poolFixture(null, false);
+  assert.equal(await quiet.run({ atNextTrack: true, source: 'pool' }), '');
+  assert.deepEqual(quiet.calls, []);
+  assert.match(quiet.logs[0], /Talk pool empty/);
+
+  const live = poolFixture(null, true);
+  assert.equal(await live.run({ atNextTrack: true, source: 'pool' }), 'First ident.');
+  assert.equal(live.calls.at(-1).kind, 'next-track');
+});

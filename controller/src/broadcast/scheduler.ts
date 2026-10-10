@@ -20,6 +20,8 @@ import { applyKnownTrackCeiling } from '../music/track-duration.js';
 import * as settings from '../settings.js';
 import { serialSteer } from '../music/steer.js';
 import { jinglePlacement, jingleRotateOwner, rotateJingleDue } from './jingle-rotate.js';
+import { talkSourceOf, pickTalkSource } from './talk-source.js';
+import * as talkPool from './talk-pool.js';
 import { normGenre, genreMatches, genreResolutionWarningOnce, inYearRange, preferEnergy, preferEnergyStrict, preferMood, applyStrictLocks, hasEraBound, eraSpan, type VocalMode } from '../music/show-filter.js';
 import { freshnessBiasedOrder } from '../music/airing.js';
 import { recencyWindowsForLibrary } from '../music/recency.js';
@@ -975,7 +977,9 @@ export async function runProgrammeOutro() {
 
 // Station ident. Gate-free runner — the /dj/segment route fires it immediately;
 // the scheduled path passes atNextTrack so it holds for the next track boundary
-// rather than ducking mid-vocal.
+// rather than ducking mid-vocal. `source: 'pool'` airs a pre-rendered clip for
+// the speaker instead of writing one (settings.talkSource); an empty pool goes
+// live while the token budget allows and stays quiet otherwise.
 const pickStationId = createStationIdPicker();
 
 // What the runner reads, behind one seam so station-ident.test.ts can drive it
@@ -985,12 +989,13 @@ function stationIdDeps() {
   return {
     withTrace, prepareEpisodeContext, getFullContext, settings, session,
     pickStationId, stationIdDaypartStamp, speakClockAllowed, dj, queue,
+    talkPool, optionalSegmentsAllowed,
   };
 }
 type StationIdDeps = ReturnType<typeof stationIdDeps>;
 
 export function createStationIdRunner(deps: () => StationIdDeps = stationIdDeps) {
-  return async function runStationId({ atNextTrack = false, automatic = false } = {}) {
+  return async function runStationId({ atNextTrack = false, automatic = false, source = 'live' as 'live' | 'pool' } = {}) {
     const d = deps();
     return d.withTrace({ kind: 'station-id' }, async () => {
       let speaker = d.settings.pickOnAirSpeaker();
@@ -998,6 +1003,27 @@ export function createStationIdRunner(deps: () => StationIdDeps = stationIdDeps)
         ? d.session.captureAutomaticHostSpeech(speaker)
         : { persona: speaker, hostSpeech: null };
       speaker = speechOwner.persona;
+      // Before the context build: a pooled ident needs none of it. The clip was
+      // written without a clock (`timeless`), so it makes no daypart claim.
+      if (source === 'pool') {
+        const clip = await d.talkPool.draw(speaker);
+        if (clip) {
+          const opts = {
+            persona: speaker, daypart: null, noClockClaim: true, clip: clip.wavPath, hostSpeech: speechOwner.hostSpeech,
+            meta: { personaId: speaker?.id, personaName: speaker?.name },
+          };
+          const accepted = atNextTrack
+            ? await d.queue.announceAtNextTrack(clip.text, 'station-id', opts)
+            : (await d.queue.announce(clip.text, 'station-id', opts)).accepted;
+          return accepted ? clip.text : null;
+        }
+        const who = speaker?.name ?? 'the host';
+        if (!d.optionalSegmentsAllowed()) {
+          d.queue.log('scheduler', `Talk pool empty for ${who} — ident skipped (over the token budget)`);
+          return '';
+        }
+        d.queue.log('scheduler', `Talk pool empty for ${who} — ident written live`);
+      }
       // A verbatim ident is operator-typed words, so it carries the same
       // `meta.verbatim` stamp as a raw /dj/say: exempt from the stand-in gate and
       // withheld from every prompt, with its label stripped and text cleaned as that say is.
@@ -1111,7 +1137,8 @@ function talkEligible(kind: TalkKind, now: Date, rolled: SessionRoll | null): bo
   if (kind === 'station-id') {
     if (!shouldFire('stationId', now)) return false;
     if (!djCallsAllowed()) return false;  // nobody listening — skip the ident
-    if (!optionalSegmentsAllowed()) return false;  // over the daily token budget — mute optional segments
+    // over the daily token budget — mute optional segments; a pooled clip costs none
+    if (!optionalSegmentsAllowed() && talkSourceOf(settings.get()) === 'live') return false;
     return true;
   }
   if (kind === 'banter') return banterEligible(now);
@@ -1174,15 +1201,18 @@ async function runTalkSlot(plan: Extract<TalkPlan, { act: 'fire' }>, rolled: Ses
   // engine is reached at all — so warming for it would reload a model nothing
   // is about to use, which is the same "quietly switch the unload off" failure
   // the fire-not-window rule above exists to avoid.
-  if (plan.kind !== 'jingle') void warmHeavy();
-  const fire = () => withTalkAir(plan.air, () => runTalkSlotInner(plan, rolled));
+  // A pooled ident is the same case: decided here so the warm can be skipped.
+  const pooled = plan.kind === 'station-id'
+    && pickTalkSource({ mode: talkSourceOf(settings.get()), budgetNormal: optionalSegmentsAllowed() }) === 'pool';
+  if (plan.kind !== 'jingle' && !pooled) void warmHeavy();
+  const fire = () => withTalkAir(plan.air, () => runTalkSlotInner(plan, rolled, pooled));
   // An immediate fire is speech on its way to this song from the moment it
   // starts writing, so an overlay ID offered meanwhile must stand down. A
   // 'next-track' fire airs at the next seam, which no overlay can reach.
   return plan.kind !== 'jingle' && plan.air === 'immediate' ? queue.whileTalkInFlight(fire) : fire();
 }
 
-async function runTalkSlotInner(plan: Extract<TalkPlan, { act: 'fire' }>, rolled: SessionRoll | null) {
+async function runTalkSlotInner(plan: Extract<TalkPlan, { act: 'fire' }>, rolled: SessionRoll | null, pooled = false) {
   try {
     switch (plan.kind) {
       case 'hourly':
@@ -1191,7 +1221,11 @@ async function runTalkSlotInner(plan: Extract<TalkPlan, { act: 'fire' }>, rolled
       case 'station-id':
         // Read off the PLAN, not hardcoded, so the table stays the only place
         // placement is decided.
-        await runStationId({ atNextTrack: plan.air === 'next-track', automatic: true });
+        await runStationId({
+          atNextTrack: plan.air === 'next-track',
+          automatic: true,
+          source: pooled ? 'pool' : 'live',
+        });
         return;
       case 'banter':
         await runBanter();
